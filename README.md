@@ -111,6 +111,118 @@ println!("Next receive address: {}", address_info.address);
 Ok::<_, anyhow::Error>(())
 ```
 
+## Pay-to-Merkle-Root with SHRINCS, P-521 and secp256k1 (experimental)
+
+This branch (`feat/p2mr`) can receive to and spend from Pay-to-Merkle-Root
+outputs ([BIP 360], witness version 2) as the prototype node of [shrincsnet/bitcoin-dev] enforces
+them on its test network: a script tree with no key path, whose leaves take, in the PQC leaf
+version `0xc2`, [SHRINCS] keys (key type `0x01`), hybrid SHRINCS + P-521 keys (`0x03`) or hybrid
+SHRINCS + P-521 + secp256k1 keys (`0x07`), and in the ECC leaf version `0xc4`, P-521 keys (66
+bytes) or hybrid P-521 + secp256k1 keys (98 bytes). secp256k1 is only ever a part of a hybrid
+key. See the [`p2mr`] module documentation, `tests/p2mr.rs` and `examples/p2mr_signet.rs`.
+
+```text
+mr({pk_mr(shrincs(S)),pk_mr(p521(P))})          SHRINCS, or P-521 while it holds
+mr({pk_mr(hybrid(S,P)),pk_mr(p521(P))})         SHRINCS and P-521 together, or P-521
+mr({pk_mr(shrincs(S)),pk_mr(p521(P,X))})        SHRINCS, or P-521 and secp256k1 together
+mr({pk_mr(hybrid(S,P,X)),pk_mr(p521(P,X))})     all three together, or P-521 and secp256k1
+
+S: SHRINCS key, 96 hex   P: x-only P-521 key, 132 hex   X: x-only secp256k1 key, 64 hex
+```
+
+The signature of a hybrid key is the signature of each of its schemes, weakest first
+(secp256k1, P-521, SHRINCS), and each signs the signature message followed by the signatures
+before it, so that breaking a weaker scheme does not let anyone replace its part.
+
+* BIP 340 style Schnorr signatures over P-521 are in the `bdk_p521` crate (`crates/p521`),
+  checked against the test vectors of the node.
+* `mr()` descriptors come from the [fork of rust-miniscript] (branch `p2mr`).
+* None of these keys can be derived from an extended public key, so such a wallet has **one
+  address**: create it with `Wallet::create_single`. Change returns to that address.
+* **A script tree of a single leaf is spendable by anyone**, so a descriptor has two leaves or
+  more.
+* The wallet holds no keys. `p2mr::sign_p521` signs PSBTs through leaves of the ECC leaf version,
+  `p2mr::sign_pqc` through leaves of the PQC leaf version with a `shrincs::ShrincsSigner`. Both
+  take the secret keys of the other schemes of hybrid keys (a P-521 key, a secp256k1 `Keypair`),
+  and sign for a hybrid key only when they have all of its secret keys.
+  `TxBuilder::p2mr_ecc_spend` and `TxBuilder::shrincs_signature_size` tell the wallet which
+  witness to estimate the fee for; by default it assumes the largest one, about 6 kWU.
+* `p2mr::verify_finalized_psbt_input` checks a spend against the rules of the node, and says
+  which part of a hybrid signature fails. `tests/p2mr_vectors.rs` checks the secp256k1 hybrid
+  key types against the node's test vectors, and `tests/p2mr_regtest.rs` (ignored by default)
+  spends them through a regtest node of the prototype, before and after the Tripwire.
+
+To try it against a signet which runs that node, through its Electrum server:
+
+```shell
+cargo test --test p2mr
+export ELECTRUM_URL=tcp://<host>:50001
+cargo run --release --example p2mr_signet -- --dir ./p2mr-signet init [--hybrid] [--secp256k1]
+cargo run --release --example p2mr_signet -- --dir ./p2mr-signet spend --leaf ecc <ADDRESS> <SATS>
+cargo run --release --example p2mr_signet -- --dir ./p2mr-signet spend --leaf pqc <ADDRESS> <SATS>
+```
+
+**Do not use this with real funds.** Outside such a test network a witness program of version 2
+is spendable by anyone. The taproot based descriptors of the next section are still here, but no
+network enforces their leaf version.
+
+A project which depends on this branch needs the `miniscript` patch of the next section, with the
+branches `feat/p2mr` and `p2mr`.
+
+[BIP 360]: https://github.com/bitcoin/bips/blob/master/bip-0360.mediawiki
+[shrincsnet/bitcoin-dev]: https://github.com/shrincsnet/bitcoin-dev/blob/26-12-08-p2mr-shrincs-p521/doc/p2mr-pqc.md
+[`p2mr`]: https://docs.rs/bdk_wallet/latest/bdk_wallet/p2mr/index.html
+
+## SHRINCS post-quantum spending paths (experimental)
+
+This fork can receive to and spend from taproot outputs which have a [SHRINCS] spending path: a
+tapscript leaf of the draft leaf version `0xc2`, in which signature opcodes take keys flagged with
+a signature scheme. See the [`shrincs`] module documentation and `examples/shrincs.rs`.
+
+```text
+tr(xpub.../0/*,pk_mux(shrincs(<96 hex chars>)))                    key path, or SHRINCS alone
+tr(<unspendable>,multi_mux(2,xpub.../0/*,shrincs(<96 hex chars>))) BIP 340 and SHRINCS together
+```
+
+* The SHRINCS scheme itself is in the `bdk_shrincs` crate (`crates/shrincs`), checked against the
+  specification's test vector fingerprints.
+* Descriptor support for these leaves comes from a [fork of rust-miniscript] 12.x (branch
+  `shrincs`), which this repository patches in through `[patch.crates-io]` in `Cargo.toml`.
+* The wallet holds no keys and no signing state. `shrincs::ShrincsSigner` signs PSBTs, taking the
+  one-time-key counter from a `shrincs::StateStore`, and falls back to stateless signatures when
+  it has no trustworthy state.
+
+**Do not use this with real funds.** SHRINCS and leaf version `0xc2` are draft proposals; no
+network enforces them, so today such a leaf can be spent by anyone who knows the script, and the
+parts the drafts leave open are filled in by this crate in ways that may not match the final
+specifications. The unstable `bdk_tx`-based `Wallet::create_psbt` does not plan spends through
+these leaves; use `Wallet::build_tx`.
+
+### Using this branch
+
+Cargo applies `[patch]` sections of the top-level workspace only, so a project which depends on
+this branch must repeat the `miniscript` patch in its own `Cargo.toml`:
+
+```toml
+[dependencies]
+bdk_wallet = { git = "https://github.com/shrincsnet/bdk-dev", branch = "feat/p2mr" }
+
+[patch.crates-io]
+miniscript = { git = "https://github.com/shrincsnet/rust-miniscript-dev", branch = "p2mr" }
+```
+
+Without the patch the build fails, because the released `miniscript` has no `pk_mux`,
+`multi_mux` or `shrincs()` support. To try it from a checkout of this repository:
+
+```shell
+cargo run --example shrincs
+cargo test --test shrincs
+```
+
+[SHRINCS]: https://github.com/SHRINCS/shrincs-bip
+[fork of rust-miniscript]: https://github.com/shrincsnet/rust-miniscript-dev/tree/p2mr
+[`shrincs`]: https://docs.rs/bdk_wallet/latest/bdk_wallet/shrincs/index.html
+
 ## Security Policy
 
 To report a security issue, please refer to the [security policy](SECURITY.md).
